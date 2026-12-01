@@ -5,6 +5,7 @@ import { migrate } from "drizzle-orm/better-sqlite3/migrator";
 import path from "path";
 import { fileURLToPath } from "url";
 import * as schema from "../app/db/schema";
+import { calculatePppPrice } from "../app/lib/ppp";
 import {
   UserRole,
   CourseStatus,
@@ -82,7 +83,7 @@ async function seed() {
       email: "alex.rivera@ralph.dev",
       role: UserRole.Admin,
       avatarUrl: "https://api.dicebear.com/9.x/avataaars/svg?seed=alex",
-      createdAt: daysAgo(120),
+      createdAt: daysAgo(420),
     })
     .returning()
     .all();
@@ -95,7 +96,7 @@ async function seed() {
       role: UserRole.Instructor,
       avatarUrl: "https://api.dicebear.com/9.x/avataaars/svg?seed=sarah",
       bio: "Senior TypeScript engineer with 10 years of experience building large-scale web applications. Previously at Stripe and Vercel. Passionate about type safety and developer tooling.",
-      createdAt: daysAgo(100),
+      createdAt: daysAgo(400),
     })
     .returning()
     .all();
@@ -108,7 +109,7 @@ async function seed() {
       role: UserRole.Instructor,
       avatarUrl: "https://api.dicebear.com/9.x/avataaars/svg?seed=marcus",
       bio: "Full-stack developer and API architect specializing in Node.js and cloud infrastructure. Has built and scaled APIs serving millions of requests daily. Conference speaker and open-source contributor.",
-      createdAt: daysAgo(95),
+      createdAt: daysAgo(380),
     })
     .returning()
     .all();
@@ -233,7 +234,7 @@ By the end of this course, you'll understand why TypeScript has become the defau
       status: CourseStatus.Published,
       coverImageUrl: "/images/course-typescript.svg",
       price: 4999,
-      createdAt: daysAgo(90),
+      createdAt: daysAgo(365),
       updatedAt: daysAgo(10),
     })
     .returning()
@@ -614,7 +615,7 @@ Practice by converting an existing JavaScript project to TypeScript. Start with 
         courseId: course1.id,
         title: modData.title,
         position: mi + 1,
-        createdAt: daysAgo(90 - mi),
+        createdAt: daysAgo(365 - mi),
       })
       .returning()
       .all();
@@ -633,7 +634,7 @@ Practice by converting an existing JavaScript project to TypeScript. Start with 
             null,
           position: li + 1,
           durationMinutes: lessonData.duration,
-          createdAt: daysAgo(90 - mi),
+          createdAt: daysAgo(365 - mi),
         })
         .returning()
         .all();
@@ -694,7 +695,7 @@ Every lesson is focused and practical. No 45-minute lectures where 40 minutes ar
       status: CourseStatus.Published,
       coverImageUrl: "/images/course-nodejs.svg",
       price: 5999,
-      createdAt: daysAgo(75),
+      createdAt: daysAgo(330),
       updatedAt: daysAgo(5),
     })
     .returning()
@@ -1115,7 +1116,7 @@ You've completed the Building REST APIs course. You now have the skills to build
         courseId: course2.id,
         title: modData.title,
         position: mi + 1,
-        createdAt: daysAgo(75 - mi),
+        createdAt: daysAgo(330 - mi),
       })
       .returning()
       .all();
@@ -1134,7 +1135,7 @@ You've completed the Building REST APIs course. You now have the skills to build
             null,
           position: li + 1,
           durationMinutes: lessonData.duration,
-          createdAt: daysAgo(75 - mi),
+          createdAt: daysAgo(330 - mi),
         })
         .returning()
         .all();
@@ -1913,18 +1914,518 @@ You've completed the Building REST APIs course. You now have the skills to build
     `Created 1 team with Bossy McBossface as admin, 1 team purchase, and ${seededCoupons.length} coupons (2 redeemed, 3 available).`
   );
 
+  const analytics = seedAnalytics({
+    instructor1Id: instructor1.id,
+    instructor2Id: instructor2.id,
+    programmingCategoryId: catBySlug["programming"].id,
+    devopsCategoryId: catBySlug["devops"].id,
+    course1: { id: course1.id, price: course1.price, lessonIds: course1LessonIds },
+    course2: { id: course2.id, price: course2.price, lessonIds: course2LessonIds },
+  });
+
   console.log("\n✓ Seed complete!");
-  console.log("  Users: 9 (1 admin, 2 instructors, 6 students)");
+  console.log(
+    `  Users: ${9 + analytics.students} (1 admin, 2 instructors, ${6 + analytics.students} students)`
+  );
   console.log("  Categories: 5");
   console.log(
-    `  Courses: 2 (${course1LessonIds.length} + ${course2LessonIds.length} lessons)`
+    `  Courses: 5 (2 published + 1 archived + 1 free + 1 draft; ${course1LessonIds.length} + ${course2LessonIds.length} lessons in the first two)`
   );
   console.log("  Quizzes: 3");
-  console.log("  Enrollments: 7");
+  console.log(`  Enrollments: ${7 + analytics.enrollments}`);
   console.log("  Course ratings: 6");
   console.log("  Lesson comments: 15 (4 questions awaiting an answer)");
-  console.log("  Purchases: 6 (5 individual + 1 team)");
-  console.log("  Teams: 1 (with 5 coupons)");
+  console.log(
+    `  Purchases: ${6 + analytics.purchases} (${5 + analytics.purchases - 1} individual + 2 team)`
+  );
+  console.log(
+    `  Lesson progress: ${analytics.progressRows} rows for the analytics students, plus the hand-written ones above`
+  );
+  console.log(`  Teams: 2 (with 5 + ${analytics.teamSeats} coupons)`);
+}
+
+// ─── Analytics data ───
+// Enough students, purchases and lesson progress for the instructor analytics
+// dashboard to be checked by eye: 12 months of purchases with visible trends,
+// regional (PPP) prices, a range of completion rates, and drop-off cliffs at
+// known lessons. A fixed-seed PRNG makes every reseed produce the same rows
+// (relative to today's date).
+
+const ANALYTICS_STUDENT_COUNT = 200;
+
+type Rng = () => number;
+
+function mulberry32(seed: number): Rng {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function pickWeighted<T>(rng: Rng, entries: readonly (readonly [T, number])[]): T {
+  const total = entries.reduce((sum, [, weight]) => sum + weight, 0);
+  let roll = rng() * total;
+  for (const [value, weight] of entries) {
+    roll -= weight;
+    if (roll < 0) return value;
+  }
+  return entries[entries.length - 1][0];
+}
+
+// null = no country recorded on the purchase (shown as "Unknown").
+const PURCHASE_COUNTRIES: readonly (readonly [string | null, number])[] = [
+  ["US", 30],
+  ["GB", 8],
+  ["DE", 6],
+  ["CA", 5],
+  ["AU", 4],
+  ["FR", 3],
+  ["JP", 2],
+  ["IN", 10], // 50% off
+  ["BR", 6], // 30% off
+  ["MX", 4], // 30% off
+  ["PL", 3], // 30% off
+  ["PH", 3], // 50% off
+  ["NG", 3], // 70% off
+  ["PK", 2], // 70% off
+  [null, 8],
+];
+
+const FIRST_NAMES = [
+  "Aiden", "Bella", "Carlos", "Dana", "Elif", "Farah", "Gabriel", "Hana",
+  "Ivan", "Jade", "Kenji", "Lena", "Mateo", "Nadia", "Omar", "Priya",
+  "Quinn", "Rosa", "Samir", "Tara",
+];
+
+const LAST_NAMES = [
+  "Adeyemi", "Becker", "Costa", "Dubois", "Eriksen", "Fischer", "Garcia",
+  "Haddad", "Ito", "Jensen", "Kowalski", "Lopez", "Mensah", "Nguyen",
+  "Okafor", "Patel", "Rossi", "Santos", "Tanaka", "Weber",
+];
+
+type AnalyticsCourse = {
+  id: number;
+  price: number;
+  pppEnabled: boolean;
+  lessonIds: number[];
+  /** Enrollments fall between these many days ago (newest, oldest). */
+  window: readonly [number, number];
+  /** Optional burst of enrollments (a launch or promo), in days ago. */
+  spike?: { window: readonly [number, number]; share: number };
+  /**
+   * 0-based lesson indices that many students never reach. Moving on to one
+   * of these succeeds `cliffChance` of the time instead of `stepChance`, which
+   * shows up in the funnel as a cliff between it and the lesson before.
+   */
+  cliffs: number[];
+  /** Chance of moving on to an ordinary next lesson; sets completion rate. */
+  stepChance: number;
+  cliffChance: number;
+};
+
+type PlannedEnrollment = {
+  course: AnalyticsCourse;
+  enrolledDaysAgo: number;
+  /** False for team seats and free courses: no purchase of their own. */
+  purchased: boolean;
+};
+
+function createAnalyticsCourse(
+  values: typeof schema.courses.$inferInsert,
+  modules: { title: string; lessons: string[] }[],
+  createdDaysAgo: number
+): { id: number; price: number; pppEnabled: boolean; lessonIds: number[] } {
+  const [course] = db
+    .insert(schema.courses)
+    .values({ ...values, createdAt: daysAgo(createdDaysAgo) })
+    .returning()
+    .all();
+
+  const lessonIds: number[] = [];
+  modules.forEach((modData, mi) => {
+    const [mod] = db
+      .insert(schema.modules)
+      .values({
+        courseId: course.id,
+        title: modData.title,
+        position: mi + 1,
+        createdAt: daysAgo(createdDaysAgo),
+      })
+      .returning()
+      .all();
+
+    modData.lessons.forEach((title, li) => {
+      const [lesson] = db
+        .insert(schema.lessons)
+        .values({
+          moduleId: mod.id,
+          title,
+          content: `## ${title}\n\nLesson notes for "${title}".`,
+          position: li + 1,
+          durationMinutes: 6 + ((mi * 5 + li * 3) % 12),
+          createdAt: daysAgo(createdDaysAgo),
+        })
+        .returning()
+        .all();
+      lessonIds.push(lesson.id);
+    });
+  });
+
+  return {
+    id: course.id,
+    price: course.price,
+    pppEnabled: course.pppEnabled,
+    lessonIds,
+  };
+}
+
+function sampleEnrollmentDay(rng: Rng, course: AnalyticsCourse): number {
+  const [newest, oldest] =
+    course.spike && rng() < course.spike.share
+      ? course.spike.window
+      : course.window;
+  // 1 - sqrt(u) leans towards `newest`, so enrollments grow over time.
+  return newest + Math.floor((oldest - newest) * (1 - Math.sqrt(rng())));
+}
+
+function seedAnalytics(ctx: {
+  instructor1Id: number;
+  instructor2Id: number;
+  programmingCategoryId: number;
+  devopsCategoryId: number;
+  course1: { id: number; price: number; lessonIds: number[] };
+  course2: { id: number; price: number; lessonIds: number[] };
+}) {
+  const rng = mulberry32(20261201);
+
+  // ── Extra courses ──
+  // Archived (Sarah): sold well last year, archived ~100 days ago.
+  const archived = createAnalyticsCourse(
+    {
+      title: "React Patterns (2025 Edition)",
+      slug: "react-patterns-2025",
+      description:
+        "Compound components, render props, hooks and state machines. Archived in favour of a rewrite, but still owned by its students.",
+      salesCopy: "## React Patterns\n\nThe patterns behind maintainable React apps.",
+      instructorId: ctx.instructor1Id,
+      categoryId: ctx.programmingCategoryId,
+      status: CourseStatus.Archived,
+      coverImageUrl: "/images/course-typescript.svg",
+      price: 3999,
+      updatedAt: daysAgo(100),
+    },
+    [
+      {
+        title: "Component Patterns",
+        lessons: ["Compound Components", "Render Props", "Higher-Order Components", "Controlled vs Uncontrolled"],
+      },
+      {
+        title: "State Patterns",
+        lessons: ["Custom Hooks", "Reducers", "Context Without Re-renders", "State Machines"],
+      },
+    ],
+    365
+  );
+
+  // Free (Marcus): published, no purchases at all.
+  const free = createAnalyticsCourse(
+    {
+      title: "Git Essentials",
+      slug: "git-essentials",
+      description: "A free, practical introduction to Git: commits, branches, merging and pull requests.",
+      salesCopy: "## Git Essentials\n\nFree forever. Learn the Git you use every day.",
+      instructorId: ctx.instructor2Id,
+      categoryId: ctx.devopsCategoryId,
+      status: CourseStatus.Published,
+      coverImageUrl: "/images/course-nodejs.svg",
+      price: 0,
+      updatedAt: daysAgo(60),
+    },
+    [
+      { title: "Basics", lessons: ["Why Version Control", "Your First Commit", "Branches"] },
+      { title: "Collaboration", lessons: ["Merging and Conflicts", "Remotes", "Pull Requests"] },
+    ],
+    200
+  );
+
+  // Draft (Marcus): not released, but beta testers bought early access. Its
+  // rows exist so that analytics leaving drafts out can be seen.
+  const draft = createAnalyticsCourse(
+    {
+      title: "Node.js Performance Tuning",
+      slug: "nodejs-performance-tuning",
+      description: "Profiling, the event loop, worker threads and caching. Work in progress.",
+      salesCopy: "## Node.js Performance Tuning\n\nComing soon.",
+      instructorId: ctx.instructor2Id,
+      categoryId: ctx.programmingCategoryId,
+      status: CourseStatus.Draft,
+      coverImageUrl: "/images/course-nodejs.svg",
+      price: 6999,
+      pppEnabled: false,
+      updatedAt: daysAgo(3),
+    },
+    [
+      { title: "Measuring", lessons: ["Profiling with --inspect", "Reading Flame Graphs", "The Event Loop"] },
+      { title: "Fixing", lessons: ["Worker Threads", "Caching Strategies"] },
+    ],
+    50
+  );
+
+  const c1: AnalyticsCourse = {
+    ...ctx.course1,
+    pppEnabled: true,
+    window: [0, 360],
+    spike: { window: [60, 67], share: 0.2 }, // promo two months ago
+    cliffs: [3, 9, 14],
+    stepChance: 0.96,
+    cliffChance: 0.55,
+  };
+  const c2: AnalyticsCourse = {
+    ...ctx.course2,
+    pppEnabled: true,
+    window: [0, 325],
+    spike: { window: [316, 330], share: 0.15 }, // launch
+    cliffs: [5, 12],
+    stepChance: 0.97,
+    cliffChance: 0.55,
+  };
+  // Short and well-liked: most students who start it finish it.
+  const c3: AnalyticsCourse = {
+    ...archived,
+    window: [110, 365],
+    cliffs: [2, 5],
+    stepChance: 0.99,
+    cliffChance: 0.8,
+  };
+  // Free, so many sign up and leave after the first lesson.
+  const c4: AnalyticsCourse = {
+    ...free,
+    window: [0, 195],
+    cliffs: [1, 4],
+    stepChance: 0.97,
+    cliffChance: 0.45,
+  };
+  const c5: AnalyticsCourse = {
+    ...draft,
+    window: [3, 40],
+    cliffs: [2],
+    stepChance: 0.95,
+    cliffChance: 0.6,
+  };
+
+  // ── Plan who enrolls where ──
+  // Student 0 leads a team that bought 10 seats of course 1 but doesn't take
+  // the course; students 1–8 take a seat each, leaving 2 seats unredeemed.
+  // Students 9–14 are beta testers of the draft course. Students 1–199 also
+  // pick one or two other courses at random.
+  const TEAM_SEATS = 10;
+  const TEAM_PURCHASE_DAYS_AGO = 180;
+  const seatHolders = [1, 2, 3, 4, 5, 6, 7, 8];
+  const seatRedeemedDaysAgo = (seat: number) =>
+    TEAM_PURCHASE_DAYS_AGO - 2 - seat * 4;
+  const betaTesters = [9, 10, 11, 12, 13, 14];
+
+  const plans: PlannedEnrollment[][] = Array.from(
+    { length: ANALYTICS_STUDENT_COUNT },
+    () => []
+  );
+
+  seatHolders.forEach((s, k) => {
+    plans[s].push({
+      course: c1,
+      enrolledDaysAgo: seatRedeemedDaysAgo(k),
+      purchased: false,
+    });
+  });
+  betaTesters.forEach((s) => {
+    plans[s].push({
+      course: c5,
+      enrolledDaysAgo: sampleEnrollmentDay(rng, c5),
+      purchased: true,
+    });
+  });
+
+  const randomCourses = [
+    [c1, 40],
+    [c2, 35],
+    [c3, 12],
+    [c4, 13],
+  ] as const;
+
+  for (let s = 1; s < ANALYTICS_STUDENT_COUNT; s++) {
+    const wanted = rng() < 0.3 ? 2 : 1;
+    let attempts = 0;
+    while (plans[s].filter((p) => p.course !== c5).length < wanted && attempts++ < 20) {
+      const course = pickWeighted(rng, randomCourses);
+      if (plans[s].some((p) => p.course === course)) continue;
+      plans[s].push({
+        course,
+        enrolledDaysAgo: sampleEnrollmentDay(rng, course),
+        purchased: course.price > 0,
+      });
+    }
+  }
+
+  // ── Students ──
+  const studentRows = plans.map((plan, i) => {
+    const first = FIRST_NAMES[i % FIRST_NAMES.length];
+    const last = LAST_NAMES[(i + Math.floor(i / FIRST_NAMES.length)) % LAST_NAMES.length];
+    // Joined a few days before their first enrollment (or the team purchase).
+    const firstActivity = Math.max(
+      i === 0 ? TEAM_PURCHASE_DAYS_AGO : 0,
+      ...plan.map((p) => p.enrolledDaysAgo)
+    );
+    return {
+      name: `${first} ${last}`,
+      email: `${first}.${last}@learner.dev`.toLowerCase(),
+      role: UserRole.Student,
+      avatarUrl: `https://api.dicebear.com/9.x/avataaars/svg?seed=${first}${last}`,
+      createdAt: daysAgo(firstActivity + Math.floor(rng() * 10)),
+    };
+  });
+  const insertedStudents = db
+    .insert(schema.users)
+    .values(studentRows)
+    .returning()
+    .all();
+  const studentIds = insertedStudents.map((u) => u.id);
+
+  // ── Team purchase and seats ──
+  const [team] = db
+    .insert(schema.teams)
+    .values({ createdAt: daysAgo(TEAM_PURCHASE_DAYS_AGO) })
+    .returning()
+    .all();
+  db.insert(schema.teamMembers)
+    .values({
+      teamId: team.id,
+      userId: studentIds[0],
+      role: TeamMemberRole.Admin,
+      createdAt: daysAgo(TEAM_PURCHASE_DAYS_AGO),
+    })
+    .run();
+  const [teamPurchase] = db
+    .insert(schema.purchases)
+    .values({
+      userId: studentIds[0],
+      courseId: c1.id,
+      amountPaid: c1.price * TEAM_SEATS,
+      country: "GB",
+      createdAt: daysAgo(TEAM_PURCHASE_DAYS_AGO),
+    })
+    .returning()
+    .all();
+  db.insert(schema.coupons)
+    .values(
+      Array.from({ length: TEAM_SEATS }, (_, k) => {
+        const holder = seatHolders[k];
+        return {
+          teamId: team.id,
+          courseId: c1.id,
+          code: `TEAM-TS-${String(k + 1).padStart(2, "0")}`,
+          purchaseId: teamPurchase.id,
+          createdAt: daysAgo(TEAM_PURCHASE_DAYS_AGO),
+          redeemedByUserId: holder === undefined ? null : studentIds[holder],
+          redeemedAt:
+            holder === undefined ? null : daysAgo(seatRedeemedDaysAgo(k)),
+        };
+      })
+    )
+    .run();
+
+  // ── Enrollments, purchases and lesson progress ──
+  const enrollmentRows: (typeof schema.enrollments.$inferInsert)[] = [];
+  const purchaseRows: (typeof schema.purchases.$inferInsert)[] = [];
+  const progressRows: (typeof schema.lessonProgress.$inferInsert)[] = [];
+
+  plans.forEach((plan, s) => {
+    const userId = studentIds[s];
+    for (const { course, enrolledDaysAgo, purchased } of plan) {
+      const n = course.lessonIds.length;
+      const daysPerLesson = 0.5 + rng() * 2.5;
+
+      // How far the student got: most open lesson 1, then each step onward
+      // is likely except at a cliff. Recent students can't be far in yet.
+      let reached = rng() < 0.92 ? 1 : 0;
+      while (reached > 0 && reached < n) {
+        const pContinue = course.cliffs.includes(reached)
+          ? course.cliffChance
+          : course.stepChance;
+        if (rng() >= pContinue) break;
+        reached++;
+      }
+      const reachableByNow = Math.floor(enrolledDaysAgo / daysPerLesson) + 1;
+      reached = Math.min(reached, reachableByNow);
+
+      const finished = reached === n;
+      const lastInProgress = !finished && reached > 0 && rng() < 0.5;
+      const lessonDaysAgo = (k: number) =>
+        Math.max(0, Math.floor(enrolledDaysAgo - (k + 1) * daysPerLesson));
+
+      for (let k = 0; k < reached; k++) {
+        const inProgress = lastInProgress && k === reached - 1;
+        progressRows.push({
+          userId,
+          lessonId: course.lessonIds[k],
+          status: inProgress
+            ? LessonProgressStatus.InProgress
+            : LessonProgressStatus.Completed,
+          completedAt: inProgress ? null : daysAgo(lessonDaysAgo(k)),
+        });
+      }
+
+      // A few duplicate progress rows for the same (user, lesson): the table
+      // has no unique index, and analytics must count each pair once.
+      if (reached > 0 && enrollmentRows.length % 25 === 0) {
+        progressRows.push({
+          userId,
+          lessonId: course.lessonIds[0],
+          status: LessonProgressStatus.Completed,
+          completedAt: daysAgo(lessonDaysAgo(0)),
+        });
+      }
+
+      enrollmentRows.push({
+        userId,
+        courseId: course.id,
+        enrolledAt: daysAgo(enrolledDaysAgo),
+        completedAt: finished ? daysAgo(lessonDaysAgo(n - 1)) : null,
+      });
+
+      if (purchased) {
+        const country = pickWeighted(rng, PURCHASE_COUNTRIES);
+        purchaseRows.push({
+          userId,
+          courseId: course.id,
+          amountPaid: course.pppEnabled
+            ? calculatePppPrice(course.price, country)
+            : course.price,
+          country,
+          createdAt: daysAgo(enrolledDaysAgo),
+        });
+      }
+    }
+  });
+
+  db.insert(schema.enrollments).values(enrollmentRows).run();
+  db.insert(schema.purchases).values(purchaseRows).run();
+  for (let i = 0; i < progressRows.length; i += 500) {
+    db.insert(schema.lessonProgress).values(progressRows.slice(i, i + 500)).run();
+  }
+
+  console.log(
+    `Created analytics data: ${ANALYTICS_STUDENT_COUNT} students, 3 extra courses (archived, free, draft), ${enrollmentRows.length} enrollments, ${purchaseRows.length + 1} purchases (1 team of ${TEAM_SEATS} seats), ${progressRows.length} lesson progress rows.`
+  );
+
+  return {
+    students: ANALYTICS_STUDENT_COUNT,
+    enrollments: enrollmentRows.length,
+    purchases: purchaseRows.length + 1,
+    progressRows: progressRows.length,
+    teamSeats: TEAM_SEATS,
+  };
 }
 
 seed().catch(console.error);
